@@ -1,0 +1,30 @@
+name: Build and test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make
+      - name: Check results against the scalar reference
+        run: make test
+      - name: Benchmark on the runner
+        run: |
+          bash scripts/benchmark.sh results/benchmark-ci.csv 1
+          {
+            echo "### Speed-up on this runner ($(nproc) cores)"
+            echo
+            echo "| Image | Kernel | Channels | Kernels | Threads | Reference | Optimised | Speed-up |"
+            echo "|---|---:|---:|---:|---:|---:|---:|---:|"
+            tail -n +2 results/benchmark-ci.csv | while IFS=, read -r w h k c n t r o s; do
+              echo "| ${w}×${h} | ${k} | ${c} | ${n} | ${t} | $((r / 1000)) ms | $((o / 1000)) ms | **${s}×** |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark
+          path: results/benchmark-ci.csv
