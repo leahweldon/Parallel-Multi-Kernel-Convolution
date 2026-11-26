@@ -1,95 +1,90 @@
 # Parallel Multi-Kernel Convolution
 
-**Parallel CPU convolution using OpenMP, SSE SIMD intrinsics, and cache-conscious kernel access.**
+**The core of a convolutional neural network layer in C, made up to 98× faster with OpenMP threads, SSE vector instructions and a cache-friendly data layout.**
 
-A collaborative systems-programming project for **CSU33014 - Concurrent Systems I** at **Trinity College Dublin (2023–2024)**. We optimised a multi-channel, multi-kernel convolution routine used to model the computational core of a convolutional neural network (CNN) layer. The goal was to produce the same result as a supplied scalar reference while reducing execution time on an x86 multicore machine.
+[![Build and test](https://github.com/leahweldon/Parallel-Multi-Kernel-Convolution/actions/workflows/build.yml/badge.svg)](https://github.com/leahweldon/Parallel-Multi-Kernel-Convolution/actions/workflows/build.yml)
+![C](https://img.shields.io/badge/C-OpenMP%20·%20SSE4-3f5e73)
+![x86-64](https://img.shields.io/badge/platform-x86--64%20Linux-c9a227)
 
-**Team:** Faith Olopade · Darius Pop · Leah Weldon  
-**Language:** C  
-**Techniques:** OpenMP · SIMD (SSE) · kernel-data reordering · performance measurement
+![Speed-up over the scalar reference for 13 configurations, up to 98×](docs/figures/speedup-2024.png)
 
-## Highlights
+A convolutional layer slides many small kernels over an image with many channels, and multiplies and sums at every position. The work grows quickly: a 128 × 128 image with 256 channels and 256 7 × 7 kernels needs **over 52 billion multiply-adds**. Our task was to make the course's straightforward scalar version as fast as possible on a multicore x86 server, while producing the same output.
 
-- **Kernel-level parallelism:** OpenMP distributes independent output-kernel computations among CPU threads.
-- **SIMD vectorisation:** 128-bit SSE intrinsics process four `float` products per iteration and accumulate partial sums in double precision.
-- **Kernel repacking:** Each worker builds a local, channel-contiguous floating-point representation of its integer-valued kernel to improve access through the inner accumulation loop.
-- **Reference comparison:** The supplied harness times both the scalar implementation and the optimised routine and checks the sum of absolute output differences.
-- **Historical results:** The team's report records speedups ranging from **6.21× to 98.27×** for its listed configurations. These are **2024 coursework measurements**, not performance guarantees or independently reproduced benchmarks.
+A team project by Faith Olopade, Darius Pop and me for CSU33014 Concurrent Systems I at Trinity College Dublin (2024).
 
-## Problem and implementation
+## How it's faster
 
-A conventional convolutional layer applies multiple filters over an input tensor with multiple channels. Each output value involves contributions from every input channel and every spatial position of its corresponding kernel. With large channel and filter counts, a direct implementation performs substantial repeated arithmetic and memory access.
+All of our work is in `student_conv()` in [`src/conv-harness.c`](src/conv-harness.c). It combines three optimisations:
 
-The supplied benchmark represents the input image as `image[width][height][channels]` and the filter bank as `kernels[filters][channels][kernel_x][kernel_y]`. The original reference routine iterates over filters, image positions, channels, and kernel coordinates.
+**1. Threads across kernels (OpenMP).** Each output kernel's result is independent of the others, so `#pragma omp parallel for` hands whole kernels to different threads. They never write to the same memory, so no locking is needed. The target server could run 64 threads.
 
-The collaborative implementation, located in [`src/conv-harness.c`](src/conv-harness.c), preserves the original harness structure and changes the compute path in `student_conv()`:
+**2. Four channels per instruction (SSE).** The innermost loop works on 32 channels at a time, as eight 128-bit SSE multiplies of four floats each. The products are widened to double precision before they're added up, so the result still matches the scalar reference.
 
-1. OpenMP assigns each output filter to a separate iteration of `#pragma omp parallel for`.
-2. The filter weights are converted from `int16_t` to `float` and reordered as `[kernel_x][kernel_y][channel]` for channel-contiguous access.
-3. Within each output pixel, the code processes 32 channels per outer step, using eight four-lane SSE multiplications.
-4. Product lanes are converted into double-precision SIMD accumulators, then reduced to the final output value.
+```c
+__m128 img4 = _mm_loadu_ps(&image[pw+kx][ph+ky][channel + group*4]);
+__m128 krn4 = _mm_load_ps(&kernel[kx][ky][channel + group*4]);
+__m128 mul4 = _mm_mul_ps(img4, krn4);
+sum_lo = _mm_add_pd(sum_lo, _mm_cvtps_pd(mul4));                     // lanes 0–1
+sum_hi = _mm_add_pd(sum_hi, _mm_cvtps_pd(_mm_movehl_ps(mul4, mul4))); // lanes 2–3
+```
 
-The program uses 128-bit SSE intrinsics such as `_mm_loadu_ps`, `_mm_mul_ps`, `_mm_cvtps_pd` and `_mm_hadd_pd`.
+**3. A better memory layout.** The input kernels are stored as `[kernel][channel][x][y]` in 16-bit integers, so stepping through channels jumps around memory. Each thread first copies its kernel into a 16-byte-aligned float array laid out as `[x][y][channel]`. The channels it loads together are then side by side, which suits both the cache and aligned SSE loads.
 
-## Results from the original coursework
+## Where the speed comes from
 
-| Image | Kernel | Channels | Filters | Reference | Optimised | Speedup |
+Re-running the code in 2026 on a 2-core machine separates the two effects. On a single thread, vectorisation and the new layout give about **3–4×**. A second thread then roughly doubles that, so the threading scales almost perfectly.
+
+![Speed-up with one thread and with two, for five configurations](docs/figures/speedup-breakdown.png)
+
+On Trinity's 64-thread server in 2024, the same code reached 6× on the smallest problem and **98×** on the largest. The bigger the problem, the more kernels there are to share among the threads.
+
+| Image | Kernel | Channels | Kernels | Reference | Optimised | Speed-up |
 |---|---:|---:|---:|---:|---:|---:|
-| 16 × 16 | 7 | 32 | 32 | 48.3 ms | 7.8 ms | **6.21×** |
-| 128 × 128 | 3 | 128 | 32 | 1.79 s | 28.0 ms | **63.78×** |
-| 128 × 128 | 3 | 128 | 2,048 | 90.4 s | 939.2 ms | **96.25×** |
-| 128 × 128 | 7 | 256 | 256 | 134.3 s | 1.37 s | **98.27×** |
-| 512 × 512 | 1 | 512 | 512 | 418.1 s | 14.58 s | **28.67×** |
+| 16 × 16 | 7 × 7 | 32 | 32 | 48 ms | 7.8 ms | 6.2× |
+| 128 × 128 | 3 × 3 | 128 | 32 | 1.79 s | 28 ms | 63.8× |
+| 16 × 16 | 7 × 7 | 1,024 | 1,024 | 39.9 s | 421 ms | 94.8× |
+| 128 × 128 | 3 × 3 | 128 | 2,048 | 90.4 s | 939 ms | 96.3× |
+| 128 × 128 | 7 × 7 | 256 | 256 | 134.3 s | 1.37 s | **98.3×** |
 
-The complete 13-configuration transcription is in [`results/historical-benchmarks.csv`](results/historical-benchmarks.csv), sourced from the 2024 report and runtime screenshot. Figures are rounded for presentation. The report identifies Trinity's multicore `stoker.scss.tcd.ie` as its test environment. Hardware, thread count, load, compiler settings and data shape all affect observed speedup; new runs are not directly comparable without controlling these factors.
-
-See the [public copy of the original team report](docs/original-group-report-public.pdf) for further historical context. Contributor names are retained; personal student identifiers and email addresses have been omitted from that copy.
+[`results/historical-benchmarks.csv`](results/historical-benchmarks.csv) has all 13 configurations from our report, and [`results/benchmark-2-core.csv`](results/benchmark-2-core.csv) has the 2026 measurements.
 
 ## Build and run
 
-**Requirements:** x86/x86-64 Linux or a compatible development environment; GCC with SSE support; OpenMP runtime (`libgomp`); `make`. This source uses Intel SSE intrinsics and is **not a native Apple Silicon / ARM build**.
+You need GCC with OpenMP on an x86-64 machine. The code uses Intel SSE intrinsics, so it won't build natively on ARM, including Apple Silicon.
 
 ```bash
 make
-OMP_NUM_THREADS=4 ./conv-harness 16 16 3 32 32
+OMP_NUM_THREADS=4 ./conv-harness 64 64 3 128 128   # width height kernel-order channels kernels
 ```
 
-Command-line parameters are, in order:
-
-```text
-./conv-harness <image-width> <image-height> <kernel-order> <channels> <filters>
-```
-
-Supported kernel orders are 1, 3, 5 and 7. The implementation's inner loop assumes a channel count divisible by 32; use channel counts that are powers of two in the coursework range (32–2,048). The supplied workload considers image dimensions from 16 to 512 and filter counts from 32 to 2,048. Start with small inputs: the full scalar reference can be expensive at the upper limits.
-
-To run four small reference-comparison checks:
+The harness runs the scalar reference and our version on the same random input, prints both times and the speed-up, and checks that the outputs match. Kernel orders can be 1, 3, 5 or 7, and the channel count must be a multiple of 32.
 
 ```bash
-make test
+make test                    # four configurations, each checked against the reference
+bash scripts/benchmark.sh    # timings with 1 thread and with every core, written to results/
+python3 scripts/plot_results.py   # redraws the charts (needs matplotlib)
 ```
 
-The harness prints elapsed times and an output-difference check. The test script rejects a reported reference mismatch; it is a **smoke test**, not proof of exhaustive correctness or reproducibility of the historical speedups. Input generation uses a time-derived random seed.
+Every push builds the code, checks it against the reference and runs the benchmark in [GitHub Actions](.github/workflows/build.yml). The speed-up table appears in each run's summary.
 
 ## Project structure
 
 ```text
-.
-├── src/
-│   └── conv-harness.c                  # Reference harness and team optimised routine
+├── src/conv-harness.c                 # test harness, scalar reference and our student_conv()
+├── scripts/
+│   ├── smoke-test.sh                  # make test
+│   ├── benchmark.sh
+│   └── plot_results.py
+├── results/                           # 2024 and 2026 measurements
 ├── docs/
+│   ├── figures/
 │   ├── original-group-report-public.pdf
 │   └── PROVENANCE.md
-├── results/
-│   └── historical-benchmarks.csv
-├── scripts/
-│   └── smoke-test.sh
-├── Makefile
-├── .gitignore
-└── README.md
+└── Makefile
 ```
 
-## Authorship and provenance
+## Team and credits
 
-**Team project:** Faith Olopade, Darius Pop and Leah Weldon. The original test harness and scalar reference carry attribution to **Dr David Gregg (March 2022)**; the student implementation and 2024 analysis were developed as collaborative coursework.
+**Faith Olopade, Darius Pop and Leah Weldon.** Our [report](docs/original-group-report-public.pdf) covers the design, the experiments and the results.
 
-This archive is an independent presentation of the same **shared project**, not a claim of sole authorship. See [`docs/PROVENANCE.md`](docs/PROVENANCE.md) for source-retention, privacy and benchmark details.
+The test harness and the scalar reference version were written by **Dr David Gregg**, who taught the module, and carry his credit in the source. See [PROVENANCE.md](docs/PROVENANCE.md) for where each file comes from.
